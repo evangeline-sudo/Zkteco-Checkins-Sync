@@ -203,7 +203,15 @@ def sync_zkteco_transactions():
     if not cfg.token:
         frappe.log_error("ZKTeco token not configured", "ZKTeco Sync")
         return
-    
+
+    lock = None
+    lock_acquired = False
+    if frappe.cache:
+        lock = frappe.cache.lock(frappe.cache.make_key("zkteco_sync_lock"), timeout=300)
+        lock_acquired = lock.acquire(blocking=False)
+        if not lock_acquired:
+            return False
+
     try:
         # Get transactions from last sync or last hour
         last_sync = frappe.db.get_single_value("ZKTeco Config", "last_sync") or (now_datetime() - timedelta(hours=1))
@@ -235,6 +243,12 @@ def sync_zkteco_transactions():
         
     except Exception as e:
         frappe.log_error(f"ZKTeco sync failed: {str(e)}", "ZKTeco Sync Fatal Error")
+    finally:
+        if lock and lock_acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
 
 
 def fetch_zkteco_transactions(cfg, start_time, end_time):
@@ -311,11 +325,14 @@ def create_employee_checkin(transaction):
         if punch_state == "1":  # Based on API response: "1" = Check Out
             log_type = "OUT"
         
+        saved_device_id = f"{device_id} (ZKTeco-{transaction_id})" if transaction_id else device_id or "ZKTeco Device"
+        device_id_candidates = list(dict.fromkeys(d for d in (device_id, saved_device_id) if d))
+
         # Check if checkin already exists (use transaction ID for uniqueness)
         existing_checkin = frappe.db.exists("Employee Checkin", {
             "employee": employee,
             "time": punch_datetime,
-            "device_id": device_id
+            "device_id": ["in", device_id_candidates],
         })
         
         if existing_checkin:
@@ -323,10 +340,15 @@ def create_employee_checkin(transaction):
         
         # Also check by transaction ID if we store it
         if transaction_id:
-            existing_by_id = frappe.db.get_value("Employee Checkin", 
-                                               {"device_id": device_id, "employee": employee}, 
-                                               "name", 
-                                               {"time": ["between", [punch_datetime - timedelta(seconds=5), punch_datetime + timedelta(seconds=5)]]})
+            existing_by_id = frappe.db.get_value(
+                "Employee Checkin",
+                {
+                    "device_id": ["in", device_id_candidates],
+                    "employee": employee,
+                    "time": ["between", [punch_datetime - timedelta(seconds=5), punch_datetime + timedelta(seconds=5)]],
+                },
+                "name",
+            )
             if existing_by_id:
                 return True
         
@@ -336,7 +358,7 @@ def create_employee_checkin(transaction):
             "employee": employee,
             "time": punch_datetime,
             "log_type": log_type,
-            "device_id": f"{device_id} (ZKTeco-{transaction_id})" if transaction_id else device_id or "ZKTeco Device",
+            "device_id": saved_device_id,
             "skip_auto_attendance": 0
         })
         
@@ -395,21 +417,21 @@ def scheduled_sync():
         if not cfg.enable_sync:
             return
             
-        # For frequent syncs (less than 60 seconds), check if we should actually run
         sync_seconds = int(cfg.seconds or 300)
-        if sync_seconds < 60:
-            last_run = frappe.cache().get_value("zkteco_last_sync_run")
-            current_time = now_datetime()
-            
-            if last_run:
-                time_diff = (current_time - get_datetime(last_run)).total_seconds()
-                if time_diff < sync_seconds:
-                    return  # Not yet time for next sync
-            
-            # Update last run time
-            frappe.cache().set_value("zkteco_last_sync_run", current_time)
+        last_run = frappe.cache.get_value("zkteco_last_sync_run")
+        current_time = now_datetime()
         
-        sync_zkteco_transactions()
+        if last_run:
+            time_diff = (current_time - get_datetime(last_run)).total_seconds()
+            required_interval = max(0, sync_seconds - 5) if sync_seconds >= 60 else sync_seconds
+            if time_diff < required_interval:
+                return  # Not yet time for next sync
+        
+        if sync_zkteco_transactions() is False:
+            return
+
+        # Update last run time
+        frappe.cache.set_value("zkteco_last_sync_run", current_time)
         
     except Exception as e:
         frappe.log_error(f"Scheduled ZKTeco sync failed: {str(e)}", "ZKTeco Scheduled Sync Error")
